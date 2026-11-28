@@ -16,8 +16,9 @@ function createTeacherPageHarness(fetchImpl: (url: string, ...args: any[]) => Pr
   const elements = new Map<string, any>();
   const ioCalls: unknown[] = [];
   const socketHandlers = new Map<string, (payload: unknown) => void>();
+  const bodyClasses = new Set<string>();
   const document = {
-    body: { classList: { add() {}, remove() {} } },
+    body: { classList: { add(name: string) { bodyClasses.add(name); }, remove(name: string) { bodyClasses.delete(name); } } },
     querySelector(selector: string) {
       let element = elements.get(selector);
       if (element === undefined) {
@@ -38,6 +39,7 @@ function createTeacherPageHarness(fetchImpl: (url: string, ...args: any[]) => Pr
   assert.ok(script);
   const socket = {
     on(event: string, handler: (payload: unknown) => void) { socketHandlers.set(event, handler); return this; },
+    emitWithAck() { return Promise.resolve({ ok: false }); },
   };
   const runtime = new Function("document", "io", "sessionStorage", "fetch", "Option", `${script};return {show,renderImportPreview,renderExportPreview,renderRestorePreview};`)(
     document,
@@ -46,7 +48,47 @@ function createTeacherPageHarness(fetchImpl: (url: string, ...args: any[]) => Pr
     fetchImpl,
     class Option {},
   ) as { show: (view: unknown) => void; renderImportPreview: (preview: unknown) => void; renderExportPreview: (preview: unknown) => void; renderRestorePreview: (preview: unknown) => void };
-  return { elements, ioCalls, socketHandlers, show: runtime.show, renderImportPreview: runtime.renderImportPreview, renderExportPreview: runtime.renderExportPreview, renderRestorePreview: runtime.renderRestorePreview };
+  return { elements, ioCalls, socketHandlers, bodyClasses, show: runtime.show, renderImportPreview: runtime.renderImportPreview, renderExportPreview: runtime.renderExportPreview, renderRestorePreview: runtime.renderRestorePreview };
+}
+
+function createReconnectPageHarness(page: string, role: "student" | "screen") {
+  const elements = new Map<string, any>();
+  const handlers = new Map<string, (payload?: any) => unknown>();
+  const bodyClasses = new Set<string>();
+  const element = () => ({
+    children: [] as any[], textContent: "", className: "", value: "", dataset: {}, hidden: false,
+    classList: { add() {}, remove() {} },
+    append(...items: any[]) { this.children.push(...items); },
+    replaceChildren(...items: any[]) { this.children = [...items]; },
+    addEventListener() {}, querySelectorAll() { return []; },
+  });
+  const document = {
+    body: { classList: { add(name: string) { bodyClasses.add(name); }, remove(name: string) { bodyClasses.delete(name); } } },
+    querySelector(selector: string) {
+      if (!elements.has(selector)) elements.set(selector, element());
+      return elements.get(selector);
+    },
+    createElement() { return element(); },
+  };
+  const socket = {
+    on(event: string, handler: (payload?: any) => unknown) { handlers.set(event, handler); return this; },
+    emitWithAck() {
+      return Promise.resolve(role === "student"
+        ? { ok: true, view: { activityCode: "1234", stage: "preparing", group: { id: "g1", name: "甲組" }, rankingRule: { name: "純速度", explanation: "" }, questions: [], results: null } }
+        : { ok: true, activity: { activityCode: "1234", stage: "preparing", groupCount: 1, rankingRule: { name: "純速度", explanation: "" }, questions: [] } });
+    },
+    removeAllListeners() {}, disconnect() {},
+  };
+  const script = page.match(/<script>([\s\S]*?)<\/script>/u)?.[1];
+  assert.ok(script);
+  new Function("document", "io", "sessionStorage", "fetch", "Option", `${script};`)(
+    document,
+    () => socket,
+    { getItem(key: string) { return key === "liveBuzzerSession" ? "session-token" : null; }, setItem() {}, removeItem() {} },
+    () => new Promise(() => {}),
+    class Option {},
+  );
+  return { elements, handlers, bodyClasses };
 }
 
 test("匯入摘要與回寫預覽都顯示定位方式及標記替換值", () => {
@@ -138,6 +180,54 @@ test("all live pages keep retrying on temporary outages and only clear identity 
   assert.doesNotMatch(studentReconnect, /clearSavedIdentity\(\)|joinForm\.hidden=false/u);
   assert.match(studentReconnect, /catch\{showDisconnected\(\)\}/u);
   assert.match(teacherLoginPage, new RegExp(teacherInvalidMessage));
+});
+
+test("teacher clears only the connection notice on Socket reconnect", async () => {
+  const harness = createTeacherPageHarness();
+  const message = harness.elements.get("#message");
+  harness.socketHandlers.get("disconnect")?.(undefined);
+  assert.equal(message.textContent, "連線中斷，重新連線中…");
+  assert.equal(harness.bodyClasses.has("connection-lost"), true);
+
+  message.textContent = "回寫失敗，請重試";
+  await harness.socketHandlers.get("connect")?.(undefined);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(message.textContent, "回寫失敗，請重試", "重連不應清除其他錯誤");
+  assert.equal(harness.bodyClasses.has("connection-lost"), false);
+
+  harness.socketHandlers.get("disconnect")?.(undefined);
+  assert.equal(message.textContent, "連線中斷，重新連線中…");
+  await harness.socketHandlers.get("connect")?.(undefined);
+  assert.equal(message.textContent, "");
+  assert.equal(harness.bodyClasses.has("connection-lost"), false);
+});
+
+test("student clears connection notice on the first restored view", () => {
+  const harness = createReconnectPageHarness(studentPage, "student");
+  const message = harness.elements.get("#message");
+  harness.handlers.get("disconnect")?.();
+  assert.equal(message.textContent, "連線中斷，重新連線中…");
+  assert.equal(harness.bodyClasses.has("connection-lost"), true);
+  harness.handlers.get("activity:student-view")?.({
+    activityCode: "1234", stage: "preparing", group: { id: "g1", name: "甲組" },
+    rankingRule: { name: "純速度", explanation: "" }, questions: [], results: null,
+  });
+  assert.equal(message.textContent, "");
+  assert.equal(harness.bodyClasses.has("connection-lost"), false);
+});
+
+test("screen clears connection notice and restores its activity on Socket reconnect", async () => {
+  const harness = createReconnectPageHarness(screenPage, "screen");
+  harness.handlers.get("disconnect")?.();
+  const root = harness.elements.get("#screen");
+  assert.equal(root.children[0]?.textContent, "連線中斷，重新連線中…");
+  assert.equal(harness.bodyClasses.has("connection-lost"), true);
+  await harness.handlers.get("connect")?.();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(harness.bodyClasses.has("connection-lost"), false);
+  assert.notEqual(root.children[0]?.textContent, "連線中斷，重新連線中…");
+  const serialize = (item: any): string => `${item.textContent}${item.children.map(serialize).join("")}`;
+  assert.match(root.children.map(serialize).join(""), /活動代碼：1234/u);
 });
 
 test("還原預覽依手動修改狀態顯示不同顏色及原值欄，且預覽不會送出確認", async () => {
