@@ -12,6 +12,7 @@ export interface StudentSocketIdentity {
 export interface LiveBuzzerSocketOptions {
   readonly teacherPin: string;
   readonly resolveStudentSession: (sessionToken: string) => StudentSocketIdentity | undefined;
+  readonly persistActivity?: (activity: ActivityState) => Promise<ActivityState>;
 }
 
 type SocketRole = "teacher" | "student" | "screen" | "anonymous";
@@ -130,6 +131,7 @@ export function createLiveBuzzerSocketServer(
   options: LiveBuzzerSocketOptions,
 ): Server {
   const io = new Server(httpServer, { serveClient: true });
+  const persistActivity = options.persistActivity ?? (async (activity) => activity);
 
   io.on("connection", (socket) => {
     const auth = socket.handshake.auth as AuthPayload;
@@ -141,6 +143,11 @@ export function createLiveBuzzerSocketServer(
         ? "anonymous"
         : "student";
     if (auth.role === "screen") socketData.role = "screen";
+    if (auth.role === "teacher" && socketData.role !== "teacher") {
+      socket.emit("auth:invalid", { code: "invalid-teacher-pin" });
+    } else if (auth.role === "student" && socketData.role !== "student") {
+      socket.emit("auth:invalid", { code: "invalid-student-session" });
+    }
     if (identity !== undefined && socketData.role === "student") {
       socketData.studentIdentity = identity;
       const activity = getActiveActivity(manager);
@@ -170,10 +177,16 @@ export function createLiveBuzzerSocketServer(
 
     socket.on("student:get-state", (callback: unknown) => {
       if (!isStudent(socket)) {
-        acknowledge(callback, { ok: false, reason: "unauthorized" });
+        const invalidIdentity = (socket.handshake.auth as AuthPayload).role === "student";
+        acknowledge(callback, { ok: false, reason: invalidIdentity ? "invalid-student-session" : "unauthorized", ...(invalidIdentity ? { code: "invalid-student-session" } : {}) });
         return;
       }
       const activity = getActiveActivity(manager);
+      if (!isValidStudentIdentity(activity, socket.data.studentIdentity)) {
+        socket.emit("auth:invalid", { code: "invalid-student-session" });
+        acknowledge(callback, { ok: false, reason: "invalid-student-session", code: "invalid-student-session" });
+        return;
+      }
       const view = activity === undefined
         ? undefined
         : createStudentView(activity, socket.data.studentIdentity!.groupId);
@@ -184,12 +197,18 @@ export function createLiveBuzzerSocketServer(
       acknowledge(callback, { ok: true, view });
     });
 
-    socket.on("student:submit", (payload: unknown, callback: unknown) => {
+    socket.on("student:submit", async (payload: unknown, callback: unknown) => {
       if (!isStudent(socket)) {
-        acknowledge(callback, { ok: false, reason: "unauthorized" });
+        const invalidIdentity = (socket.handshake.auth as AuthPayload).role === "student";
+        acknowledge(callback, { ok: false, reason: invalidIdentity ? "invalid-student-session" : "unauthorized", ...(invalidIdentity ? { code: "invalid-student-session" } : {}) });
         return;
       }
       const activity = getActiveActivity(manager);
+      if (!isValidStudentIdentity(activity, socket.data.studentIdentity)) {
+        socket.emit("auth:invalid", { code: "invalid-student-session" });
+        acknowledge(callback, { ok: false, reason: "invalid-student-session", code: "invalid-student-session" });
+        return;
+      }
       if (activity === undefined || !isRecord(payload) ||
           typeof payload.questionNumber !== "number" || !isAnswerMap(payload.answers)) {
         acknowledge(callback, { ok: false, reason: "invalid-request" });
@@ -202,13 +221,18 @@ export function createLiveBuzzerSocketServer(
         return;
       }
 
-      acknowledge(callback, { ok: true, questionNumber: result.submission.questionNumber });
-      broadcastStudentViews(io, activity, identity.groupId);
-      broadcastTeacherView(io, activity);
-      broadcastScreenView(io, activity);
+      try {
+        const persistedActivity = await persistActivity(activity);
+        acknowledge(callback, { ok: true, questionNumber: result.submission.questionNumber });
+        broadcastStudentViews(io, persistedActivity, identity.groupId);
+        broadcastTeacherView(io, persistedActivity);
+        broadcastScreenView(io, persistedActivity);
+      } catch {
+        acknowledge(callback, { ok: false, reason: "persistence-failed" });
+      }
     });
 
-    socket.on("teacher:start", (callback: unknown) => {
+    socket.on("teacher:start", async (callback: unknown) => {
       if (rejectTeacherAction(socket, callback)) return;
       const result = manager.transition("buzzing");
       if (!result.ok) {
@@ -216,13 +240,19 @@ export function createLiveBuzzerSocketServer(
         return;
       }
       const activity = getActiveActivity(manager)!;
-      acknowledge(callback, { ok: true, stage: activity.stage });
-      broadcastStudentViews(io, activity);
-      broadcastTeacherView(io, activity);
-      broadcastScreenView(io, activity);
+      try {
+        const persistedActivity = await persistActivity(activity);
+        acknowledge(callback, { ok: true, stage: persistedActivity.stage });
+        broadcastStudentViews(io, persistedActivity);
+        broadcastTeacherView(io, persistedActivity);
+        broadcastScreenView(io, persistedActivity);
+      } catch {
+        activity.stage = "preparing";
+        acknowledge(callback, { ok: false, reason: "persistence-failed" });
+      }
     });
 
-    socket.on("teacher:end", (callback: unknown) => {
+    socket.on("teacher:end", async (callback: unknown) => {
       if (rejectTeacherAction(socket, callback)) return;
       const result = manager.transition("ended");
       if (!result.ok) {
@@ -230,18 +260,26 @@ export function createLiveBuzzerSocketServer(
         return;
       }
       const activity = getActiveActivity(manager)!;
-      acknowledge(callback, { ok: true, stage: activity.stage });
-      broadcastStudentViews(io, activity);
-      broadcastTeacherView(io, activity);
-      broadcastScreenView(io, activity);
+      try {
+        const persistedActivity = await persistActivity(activity);
+        acknowledge(callback, { ok: true, stage: persistedActivity.stage });
+        broadcastStudentViews(io, persistedActivity);
+        broadcastTeacherView(io, persistedActivity);
+        broadcastScreenView(io, persistedActivity);
+      } catch {
+        activity.stage = "buzzing";
+        acknowledge(callback, { ok: false, reason: "persistence-failed" });
+      }
     });
 
-    socket.on("teacher:set-ranking-rule", (payload: unknown, callback: unknown) => {
+    socket.on("teacher:set-ranking-rule", async (payload: unknown, callback: unknown) => {
       if (rejectTeacherAction(socket, callback)) return;
       if (!isRankingRule(payload)) {
         acknowledge(callback, { ok: false, reason: "invalid-request" });
         return;
       }
+      const activityBeforeUpdate = getActiveActivity(manager);
+      const previousRule = activityBeforeUpdate?.rankingRule;
       const result = manager.setRankingRule(payload);
       if (!result.ok) {
         acknowledge(callback, result.reason === "ranking-rule-locked"
@@ -250,13 +288,19 @@ export function createLiveBuzzerSocketServer(
         return;
       }
       const activity = getActiveActivity(manager)!;
-      acknowledge(callback, { ok: true, rankingRule: result.rankingRule });
-      broadcastStudentViews(io, activity);
-      broadcastTeacherView(io, activity);
-      broadcastScreenView(io, activity);
+      try {
+        const persistedActivity = await persistActivity(activity);
+        acknowledge(callback, { ok: true, rankingRule: persistedActivity.rankingRule });
+        broadcastStudentViews(io, persistedActivity);
+        broadcastTeacherView(io, persistedActivity);
+        broadcastScreenView(io, persistedActivity);
+      } catch {
+        if (previousRule !== undefined) activity.rankingRule = previousRule;
+        acknowledge(callback, { ok: false, reason: "persistence-failed" });
+      }
     });
 
-    socket.on("teacher:set-question-descriptions", (payload: unknown, callback: unknown) => {
+    socket.on("teacher:set-question-descriptions", async (payload: unknown, callback: unknown) => {
       if (rejectTeacherAction(socket, callback)) return;
       if (typeof payload !== "boolean") {
         acknowledge(callback, { ok: false, reason: "invalid-request" });
@@ -267,11 +311,18 @@ export function createLiveBuzzerSocketServer(
         acknowledge(callback, { ok: false, reason: "activity-unavailable" });
         return;
       }
+      const previous = activity.showQuestionDescriptions;
       activity.showQuestionDescriptions = payload;
-      acknowledge(callback, { ok: true, visible: payload });
-      broadcastStudentViews(io, activity);
-      broadcastTeacherView(io, activity);
-      broadcastScreenView(io, activity);
+      try {
+        const persistedActivity = await persistActivity(activity);
+        acknowledge(callback, { ok: true, visible: payload });
+        broadcastStudentViews(io, persistedActivity);
+        broadcastTeacherView(io, persistedActivity);
+        broadcastScreenView(io, persistedActivity);
+      } catch {
+        activity.showQuestionDescriptions = previous;
+        acknowledge(callback, { ok: false, reason: "persistence-failed" });
+      }
     });
 
     socket.on("teacher:get-full-view", (callback: unknown) => {
