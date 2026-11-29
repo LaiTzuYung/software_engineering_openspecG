@@ -126,6 +126,7 @@ npm test
 | [big-screen.md](docs/manual-tests/big-screen.md) | 大螢幕三階段與 WebSocket 內容、R8 學生結果 |
 | [restore-first.md](docs/manual-tests/restore-first.md) | 多次回寫後還原到第一次前、手動修改標示 |
 | [persistence.md](docs/manual-tests/persistence.md) | 伺服器重啟後恢復、重連、固定／隨機 PIN、重啟後還原 |
+| [import-preview-error.md](docs/manual-tests/import-preview-error.md) | 匯入預覽失敗時顯示錯誤訊息（前端 bug 修正，非 change） |
 
 CLI 匯入預覽（除錯用）：
 
